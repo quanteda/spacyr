@@ -44,6 +44,12 @@ jobs:
             install_path = file.path(normalizePath(Sys.getenv("RUNNER_TEMP"), winslash = "/"), "package")
           )
         shell: Rscript {0}
+        env:
+          # covr 4.0.0 uploads with Codecov's current protocol, which needs an
+          # upload token for every branch of this repository; without one,
+          # only pull requests from forks are accepted. An empty value, as
+          # for a fork, which has no access to the secret, means no token.
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Show testthat output
         if: always()

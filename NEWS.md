@@ -71,6 +71,7 @@ Most code written for 1.4.0 runs unchanged. These changes can need attention; ea
 ## Bug fixes
 
 * `entity_extract()` and `entity_consolidate()` now keep entity labels that contain underscores, such as a custom `PUBLIC_AGENCY` label. Previously they cut the label at its first underscore, giving `PUBLIC`. The labels of spaCy's standard models have no underscores, so their results are unchanged.
+* `spacy_install()` now reads correctly, on Windows, which versions of Python a spaCy release supports. Previously the requirement published on PyPI was misread there, so `spacy_install()` did not use a suitable Python already on the system but installed the newest one available through `reticulate::install_python()`, even one that the spaCy release does not support: for example Python 3.15 for spaCy 3.8.13, whose installation then failed. A requirement that cannot be interpreted is now treated as unknown, as when PyPI cannot be reached.
 
 ## Documentation
 
