@@ -14,8 +14,11 @@ openmp_fixture <- function() {
   loaded <- file.path(dir, "R", "libomp.dylib")
   writeLines("torch's runtime", bundled)
   writeLines("R's runtime", loaded)
+  writeLines("torch's library", file.path(dir, "torch", "lib", "libtorch_cpu.dylib"))
   list(bundled = bundled, loaded = loaded, backup = paste0(bundled, ".orig"),
-       lock = paste0(bundled, ".spacyr-lock"))
+       stamp = paste0(bundled, ".spacyr-verified"),
+       previous = paste0(bundled, ".spacyr-previous"),
+       library = file.path(dir, "torch", "lib", "libtorch_cpu.dylib"))
 }
 
 # the same file, following links, standing for os.path.samefile() in Python
@@ -23,19 +26,63 @@ same_path <- function(a, b) {
   file.exists(a) && file.exists(b) && normalizePath(a) == normalizePath(b)
 }
 
+# standing for fingerprint() in Python: the link, the runtime it gives,
+# torch's own runtime and torch's libraries, here by their contents
+fake_fingerprint <- function(bundled) {
+  if (!file.exists(bundled)) return(NULL)
+  libraries <- sort(list.files(dirname(bundled), pattern = "\\.dylib$", full.names = TRUE))
+  libraries <- libraries[!startsWith(basename(libraries), basename(bundled))]
+  backup <- paste0(bundled, ".orig")
+  digest <- function(path) unname(tools::md5sum(path))
+  as.list(c("test", paste("link", Sys.readlink(bundled)),
+            paste("runtime", normalizePath(bundled), digest(bundled)),
+            paste("original", if (file.exists(backup)) digest(backup) else ""),
+            paste("torch", basename(libraries), digest(libraries))))
+}
+
+# What the sessions under test did with the lock: "open", "shared", "unlock",
+# "exclusive" and "close", and whether torch's runtime was a link at "close"
+lock_log <- new.env()
+
 mock_module <- function(bundled, loaded, torch_imported = FALSE) {
+  lock_log$events <- character()
+  lock_log$link_at_close <- NA
+  record <- function(event) lock_log$events <- c(lock_log$events, event)
   list(torch_runtime = function() bundled,
        loaded_runtimes = function() as.list(loaded),
        same_file = same_path,
+       fingerprint = fake_fingerprint,
+       lock_open = function(directory) { record("open"); 1L },
+       lock_try = function(fd, exclusive) {
+         record(if (exclusive) "exclusive" else "shared")
+         TRUE
+       },
+       lock_unlock = function(fd) { record("unlock"); NULL },
+       lock_close = function(fd) {
+         record("close")
+         lock_log$link_at_close <- !is.null(bundled) && spacyr:::is_link(bundled)
+         NULL
+       },
        torch_imported = function() torch_imported)
 }
 
 passes <- function(python, ...) list(ok = TRUE, timed_out = FALSE, output = character())
 fails <- function(python, ...) list(ok = FALSE, timed_out = FALSE, output = "ImportError: no")
 
+# a test of torch that passes, and counts how often it is run
+probes <- new.env()
+counted <- function(python, ...) {
+  probes$n <- probes$n + 1L
+  passes(python, ...)
+}
+
 mock_openmp <- function(bundled, loaded, torch_imported = FALSE, check = passes,
-                        managed = TRUE, env = parent.frame()) {
-  module <- mock_module(bundled, loaded, torch_imported)
+                        managed = TRUE, module = mock_module(bundled, loaded, torch_imported),
+                        env = parent.frame()) {
+  probes$n <- 0L
+  # a lock that the test leaves held is released before the mock is undone
+  do.call(on.exit, list(quote(spacyr:::openmp_release()), add = TRUE, after = FALSE),
+          envir = env)
   local_mocked_bindings(load_spacyr_module = function(name) module,
                         openmp_check_torch = check,
                         openmp_env_managed = function(bundled) managed,
@@ -50,10 +97,16 @@ local_fix <- function(fix, env = parent.frame()) {
                         add = TRUE, after = FALSE), envir = env)
 }
 
+# torch's own runtime, and nothing that spacyr keeps beside it
 untouched <- function(f) {
   !spacyr:::is_link(f$bundled) &&
     identical(readLines(f$bundled), "torch's runtime") &&
-    !file.exists(f$backup)
+    !file.exists(f$backup) && !file.exists(f$stamp) && !spacyr:::is_link(f$previous)
+}
+
+# no file that is only there while the runtime is being replaced
+no_staging <- function(f) {
+  !length(list.files(dirname(f$bundled), pattern = "^\\.spacyr-openmp-", all.files = TRUE))
 }
 
 skip_without_links <- function() {
@@ -64,20 +117,37 @@ test_that("torch's runtime is replaced by a link to the one that is loaded", {
   skip_without_links()
   f <- openmp_fixture()
   local_fix(NULL)
-  mock_openmp(f$bundled, f$loaded)
+  mock_openmp(f$bundled, f$loaded, check = counted)
   expect_message(linked <- spacyr:::resolve_openmp_conflict("python"),
                  "replaced by a link")
   expect_true(linked)
   expect_identical(Sys.readlink(f$bundled), f$loaded)
   expect_identical(readLines(f$bundled), "R's runtime")
   expect_identical(readLines(f$backup), "torch's runtime")
-  expect_true(file.exists(f$lock))
-  expect_false(file.exists(paste0(f$bundled, ".spacyr-link")))
+  expect_true(no_staging(f))
+  expect_identical(probes$n, 1L)
+  # changed and tested under the exclusive lock, for which the share is
+  # given up first; it is then shared again and held for spacy_initialize()
+  # to release once torch is loaded
+  expect_identical(lock_log$events, c("open", "shared", "unlock", "exclusive", "shared"))
+  expect_false(is.null(spacyr:::spacyr_env$openmp_lock))
+  spacyr:::openmp_release()
+  expect_identical(lock_log$events,
+                   c("open", "shared", "unlock", "exclusive", "shared", "close"))
+  expect_null(spacyr:::spacyr_env$openmp_lock)
+  # nothing but the backup and the record of the test is left beside it
+  expect_setequal(list.files(dirname(f$bundled), all.files = TRUE, no.. = TRUE),
+                  c(basename(f$bundled), basename(f$backup), basename(f$stamp),
+                    basename(f$library)))
 
-  # once linked, there is nothing more to do
+  # once linked and tested, there is nothing more to do: no test, and no
+  # exclusive lock that other sessions would have to wait for
+  mock_openmp(f$bundled, f$loaded,
+              check = function(...) stop("torch must not be tested again"))
   expect_silent(linked <- spacyr:::resolve_openmp_conflict("python"))
   expect_false(linked)
   expect_identical(Sys.readlink(f$bundled), f$loaded)
+  expect_identical(lock_log$events, c("open", "shared"))
 })
 
 test_that("nothing is changed without two runtimes", {
@@ -245,7 +315,9 @@ test_that("a runtime that could not be put back is reported", {
   # with the command that puts it back
   expect_match(conditionMessage(err),
                paste0("mv '", f$backup, "' '", f$bundled, "'"), fixed = TRUE)
-  expect_true(file.exists(f$lock))
+  # the lock is released, not left for spacy_initialize()
+  expect_identical(utils::tail(lock_log$events, 1), "close")
+  expect_null(spacyr:::spacyr_env$openmp_lock)
 })
 
 test_that("putting the runtime back says whether torch's own is in place", {
@@ -274,7 +346,8 @@ test_that("a runtime that cannot be replaced is an error, and is left as it was"
   # added to, not replacing, the exit handler that undoes the mock
   on.exit(Sys.chmod(dirname(f$bundled), "0755"), add = TRUE)
   skip_if(file.access(dirname(f$bundled), 2) == 0, "directory is writable")
-  expect_error(spacyr:::resolve_openmp_conflict("python"), "cannot be written to")
+  err <- expect_error(spacyr:::resolve_openmp_conflict("python"), "could not be replaced")
+  expect_match(conditionMessage(err), "Check that you can write", fixed = TRUE)
   err <- expect_error(spacyr:::openmp_link(f$bundled, f$loaded), "could not be replaced")
   expect_match(conditionMessage(err), "Check that you can write", fixed = TRUE)
   expect_false(grepl("ln -sf", conditionMessage(err), fixed = TRUE))
@@ -303,102 +376,185 @@ test_that("failed publication preserves the current runtime and previous backup"
   }
 })
 
-# Run a separate R process with the source functions and no Python or spaCy.
-# Locking twice in one R process is reentrant and cannot test contention.
-openmp_child <- function(code, args = character(), wait = TRUE, stdout = TRUE) {
-  script <- tempfile(fileext = ".R")
-  functions <- c("openmp_lock_path", "openmp_lock", "openmp_state", "is_link",
-                 "openmp_link", "openmp_backup", "openmp_restore", "openmp_restore_hint",
-                 "resolve_openmp_conflict", "openmp_fix_option", "openmp_link_target")
-  definitions <- unlist(lapply(functions, function(name)
-    c(paste0(name, " <-"), deparse(get(name, asNamespace("spacyr"))))))
-  writeLines(c(paste0(".libPaths(", paste(deparse(.libPaths()), collapse = ""), ")"),
-               definitions, code), script)
-  system2(file.path(R.home("bin"), "Rscript"),
-          c("--vanilla", shQuote(script), shQuote(args)),
-          wait = wait, stdout = stdout, stderr = if (wait) TRUE else stdout)
-}
+# The lock --------------------------------------------------------------
 
-test_that("a live lock cannot be stolen, and a dead owner's lock is reusable", {
+test_that("a session that changes nothing shares the lock, and keeps it for loading", {
   skip_without_links()
+  local_fix(NULL)
+  # an environment that this session may not change, with a link made by
+  # hand that points to the loaded runtime
   f <- openmp_fixture()
-  lock <- spacyr:::openmp_lock(f$bundled)
-  on.exit(filelock::unlock(lock), add = TRUE)
-  expect_true(file.exists(f$lock))
-  # Age cannot establish that the owner has exited.
-  Sys.setFileTime(f$lock, Sys.time() - 3600)
-  out <- openmp_child(c(
-    "bundled <- commandArgs(TRUE)[1]",
-    "tryCatch(openmp_lock(bundled, wait = 0.2), error = function(e) cat(conditionMessage(e)))"
-  ), f$bundled)
-  expect_match(paste(out, collapse = "\n"), "Another process has been changing")
-  filelock::unlock(lock)
-  # Exit without unlock: the OS releases the lock, keeping the file in place.
-  out <- openmp_child(c("lock <- openmp_lock(commandArgs(TRUE)[1])", "cat('locked')"), f$bundled)
-  expect_identical(out, "locked")
-  lock <- spacyr:::openmp_lock(f$bundled, wait = 0.2)
-  expect_s3_class(lock, "filelock_lock")
+  file.remove(f$bundled)
+  file.symlink(f$loaded, f$bundled)
+  before <- list.files(dirname(f$bundled), all.files = TRUE, no.. = TRUE)
+  mock_openmp(f$bundled, f$loaded, managed = FALSE, check = counted)
+  expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+  # tested under the shared lock, which stays held: no other session can
+  # change the link between the test and the loading of torch
+  expect_identical(probes$n, 1L)
+  expect_identical(lock_log$events, c("open", "shared"))
+  expect_false(is.null(spacyr:::spacyr_env$openmp_lock))
+  # and nothing is written to the environment, not even the record
+  expect_identical(list.files(dirname(f$bundled), all.files = TRUE, no.. = TRUE), before)
+
+  # a failed test is an error, and the lock is released
+  mock_openmp(f$bundled, f$loaded, managed = FALSE, check = fails)
+  expect_error(spacyr:::resolve_openmp_conflict("python"),
+               "The environment was left unchanged")
+  expect_identical(lock_log$events, c("open", "shared", "close"))
+  expect_null(spacyr:::spacyr_env$openmp_lock)
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+
+  # with the record that a session that may change it left, no test is run
+  mock_openmp(f$bundled, f$loaded, managed = TRUE, check = counted)
+  expect_silent(spacyr:::resolve_openmp_conflict("python"))
+  expect_true(file.exists(f$stamp))
+  mock_openmp(f$bundled, f$loaded, managed = FALSE,
+              check = function(...) stop("torch must not be tested again"))
+  expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+  expect_identical(lock_log$events, c("open", "shared"))
 })
 
-test_that("a change that another process made while waiting is accepted", {
+test_that("a conflict in an environment that may not be changed releases the lock", {
+  skip_without_links()
+  f <- openmp_fixture()
+  local_fix(NULL)
+  mock_openmp(f$bundled, f$loaded, managed = FALSE)
+  expect_error(spacyr:::resolve_openmp_conflict("python"), "does not manage")
+  # only ever shared: the session waited for no one, and made no one wait
+  expect_identical(lock_log$events, c("open", "shared", "close"))
+  expect_true(untouched(f))
+})
+
+test_that("a directory that cannot be locked is an error", {
+  skip_without_links()
+  f <- openmp_fixture()
+  local_fix(NULL)
+  module <- mock_module(f$bundled, f$loaded)
+  module$lock_try <- function(fd, exclusive) stop("Operation not supported")
+  mock_openmp(f$bundled, f$loaded, module = module)
+  err <- expect_error(spacyr:::resolve_openmp_conflict("python"), "cannot be locked")
+  expect_match(conditionMessage(err), "Operation not supported", fixed = TRUE)
+  expect_true(untouched(f))
+  expect_identical(utils::tail(lock_log$events, 1), "close")
+  expect_null(spacyr:::spacyr_env$openmp_lock)
+})
+
+test_that("waiting for another session's lock ends with an error", {
+  skip_without_links()
+  f <- openmp_fixture()
+  module <- mock_module(f$bundled, f$loaded)
+  module$lock_try <- function(fd, exclusive) FALSE
+  started <- Sys.time()
+  expect_error(spacyr:::openmp_lock(module, f$bundled, exclusive = FALSE, wait = 0.5),
+               "Another process has been changing")
+  expect_gt(as.numeric(difftime(Sys.time(), started, units = "secs")), 0.4)
+  expect_identical(utils::tail(lock_log$events, 1), "close")
+})
+
+test_that("a session that does not get the exclusive lock looks again, and gives up in time", {
+  skip_without_links()
+  local_fix(NULL)
+  # other sessions share the lock for a while, as they do while loading spaCy
+  f <- openmp_fixture()
+  module <- mock_module(f$bundled, f$loaded)
+  refused <- 0L
+  try_lock <- module$lock_try
+  module$lock_try <- function(fd, exclusive) {
+    if (exclusive && refused < 2L) {
+      refused <<- refused + 1L
+      lock_log$events <- c(lock_log$events, "refused")
+      return(FALSE)
+    }
+    try_lock(fd, exclusive)
+  }
+  mock_openmp(f$bundled, f$loaded, module = module, check = counted)
+  expect_message(expect_true(spacyr:::resolve_openmp_conflict("python")),
+                 "replaced by a link")
+  # its share is given up before each request, never kept while waiting
+  expect_identical(lock_log$events,
+                   c("open", "shared", "unlock", "refused", "shared", "unlock", "refused",
+                     "shared", "unlock", "exclusive", "shared"))
+  expect_identical(probes$n, 1L)
+
+  # another session does the work in the meantime: nothing is left to do
+  f <- openmp_fixture()
+  module <- mock_module(f$bundled, f$loaded)
+  try_lock <- module$lock_try
+  real_link <- spacyr:::openmp_link
+  module$lock_try <- function(fd, exclusive) {
+    if (!exclusive) return(try_lock(fd, exclusive))
+    real_link(f$bundled, f$loaded)
+    spacyr:::openmp_mark_verified(module, f$bundled)
+    FALSE
+  }
+  mock_openmp(f$bundled, f$loaded, module = module, check = counted)
+  expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+  expect_identical(probes$n, 0L)
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+
+  # they never let go
+  f <- openmp_fixture()
+  module <- mock_module(f$bundled, f$loaded)
+  try_lock <- module$lock_try
+  module$lock_try <- function(fd, exclusive) !exclusive && try_lock(fd, exclusive)
+  mock_openmp(f$bundled, f$loaded, module = module)
+  started <- Sys.time()
+  expect_error(spacyr:::resolve_openmp_conflict("python", wait = 0.5),
+               "while it needs to be changed")
+  expect_gt(as.numeric(difftime(Sys.time(), started, units = "secs")), 0.4)
+  expect_true(untouched(f))
+  expect_identical(utils::tail(lock_log$events, 1), "close")
+})
+
+test_that("a change that another session made while this one waited is accepted", {
+  skip_without_links()
+  local_fix(NULL)
+  real_lock <- spacyr:::openmp_lock
+  real_link <- spacyr:::openmp_link
+  for (recorded in c(TRUE, FALSE)) {
+    f <- openmp_fixture()
+    mock_openmp(f$bundled, f$loaded, check = counted)
+    # the other session finishes just before this one gets the lock: with
+    # its test passed and recorded, or with the link made and no more
+    waited <- FALSE
+    local_mocked_bindings(
+      openmp_lock = function(omp, bundled, exclusive, ..., lock = NULL) {
+        if (!waited) {
+          waited <<- TRUE
+          real_link(bundled, f$loaded)
+          if (recorded) spacyr:::openmp_mark_verified(omp, bundled)
+        }
+        real_lock(omp, bundled, exclusive, ..., lock = lock)
+      },
+      openmp_link = function(...) stop("the runtime must not be linked again"),
+      .package = "spacyr")
+    expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+    expect_identical(Sys.readlink(f$bundled), f$loaded)
+    expect_identical(readLines(f$backup), "torch's runtime")
+    # a link whose test is not on record may never have finished it
+    expect_identical(probes$n, if (recorded) 0L else 1L)
+    expect_true(file.exists(f$stamp))
+    spacyr:::openmp_release()
+  }
+})
+
+test_that("sessions that keep undoing each other's change end with an error", {
   skip_without_links()
   f <- openmp_fixture()
   local_fix(NULL)
   mock_openmp(f$bundled, f$loaded)
-  # the other process finishes its change just before this one gets the lock
-  real_lock <- spacyr:::openmp_lock
-  real_link <- spacyr:::openmp_link
-  local_mocked_bindings(
-    openmp_lock = function(bundled, ...) {
-      real_link(bundled, f$loaded)
-      real_lock(bundled, ...)
-    },
-    openmp_link = function(...) stop("the runtime must not be linked again"),
-    .package = "spacyr")
-  expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
-  expect_identical(Sys.readlink(f$bundled), f$loaded)
-  expect_identical(readLines(f$backup), "torch's runtime")
-  expect_true(file.exists(f$lock))
+  rounds <- 0L
+  local_mocked_bindings(openmp_repair = function(omp, bundled, python) {
+    rounds <<- rounds + 1L
+    FALSE
+  }, .package = "spacyr")
+  expect_error(spacyr:::resolve_openmp_conflict("python"), "keep changing")
+  expect_identical(rounds, 3L)
+  expect_identical(utils::tail(lock_log$events, 1), "close")
 })
 
-test_that("a second process waits for a tentative link and its possible rollback", {
-  skip_without_links()
-  local_fix(NULL)
-  for (restore in c(FALSE, TRUE)) {
-    f <- openmp_fixture()
-    ready <- paste0(f$bundled, ".ready")
-    done <- paste0(f$bundled, ".done")
-    log <- paste0(f$bundled, ".log")
-    openmp_child(c(
-      "args <- commandArgs(TRUE)",
-      "lock <- openmp_lock(args[1])",
-      "openmp_link(args[1], args[2])",
-      "file.create(args[3])",
-      "Sys.sleep(1)",
-      "if (args[5] == 'TRUE') stopifnot(openmp_restore(args[1]))",
-      "file.create(args[4])"
-    ), c(f$bundled, f$loaded, ready, done, as.character(restore)),
-    wait = FALSE, stdout = log)
-    started <- Sys.time()
-    while (!file.exists(ready) && difftime(Sys.time(), started, units = "secs") < 10)
-      Sys.sleep(0.02)
-    expect_true(file.exists(ready), info = paste(readLines(log), collapse = "\n"))
-    if (!file.exists(ready)) next
-    probes <- 0L
-    mock_openmp(f$bundled, f$loaded, check = function(...) {
-      expect_true(file.exists(done))
-      probes <<- probes + 1L
-      passes(...)
-    })
-    if (restore) expect_message(spacyr:::resolve_openmp_conflict("python"), "replaced by a link")
-    else expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
-    expect_identical(probes, 1L)
-    expect_true(file.exists(done))
-    expect_identical(readLines(f$backup), "torch's runtime")
-  }
-})
-
-test_that("unexpected probe errors and interrupts roll back before unlocking", {
+test_that("errors and interrupts in the test put the runtime back before unlocking", {
   skip_without_links()
   local_fix(NULL)
   for (interrupted in c(FALSE, TRUE)) {
@@ -415,10 +571,262 @@ test_that("unexpected probe errors and interrupts roll back before unlocking", {
       expect_true(caught)
     } else expect_error(spacyr:::resolve_openmp_conflict("python"), "probe could not start")
     expect_true(untouched(f))
-    out <- openmp_child(c("lock <- openmp_lock(commandArgs(TRUE)[1], wait = 0.2)",
-                          "cat('unlocked')"), f$bundled)
-    expect_identical(out, "unlocked")
+    expect_identical(utils::tail(lock_log$events, 1), "close")
+    # torch's own runtime was back when the lock was given up
+    expect_false(lock_log$link_at_close)
+    expect_null(spacyr:::spacyr_env$openmp_lock)
   }
+})
+
+# The record of a passed test ------------------------------------------
+
+test_that("a link is tested again when what was tested has changed", {
+  skip_without_links()
+  local_fix(NULL)
+  changes <- list(
+    "R's runtime" = function(f) writeLines("a newer R's runtime", f$loaded),
+    "a library of torch" = function(f) writeLines("a newer library", f$library),
+    "torch's own runtime" = function(f) writeLines("another original", f$backup),
+    "the record" = function(f) writeLines("something else", f$stamp),
+    "the record is gone" = function(f) file.remove(f$stamp))
+  for (what in names(changes)) {
+    f <- openmp_fixture()
+    mock_openmp(f$bundled, f$loaded, check = counted)
+    suppressMessages(spacyr:::resolve_openmp_conflict("python"))
+    expect_identical(probes$n, 1L, info = what)
+    expect_silent(spacyr:::resolve_openmp_conflict("python"))
+    expect_identical(probes$n, 1L, info = what)
+
+    changes[[what]](f)
+    expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+    expect_identical(probes$n, 2L, info = what)
+    # the link stays, tested as it is now
+    expect_identical(Sys.readlink(f$bundled), f$loaded, info = what)
+    expect_silent(spacyr:::resolve_openmp_conflict("python"))
+    expect_identical(probes$n, 2L, info = what)
+  }
+})
+
+test_that("a test that fails or does not finish leaves no record", {
+  skip_without_links()
+  local_fix(NULL)
+  # a link that passed its test, and then a runtime that changed
+  setup <- function() {
+    f <- openmp_fixture()
+    mock_openmp(f$bundled, f$loaded)
+    suppressMessages(spacyr:::resolve_openmp_conflict("python"))
+    writeLines("a newer R's runtime", f$loaded)
+    f
+  }
+  f <- setup()
+  expect_true(file.exists(f$stamp))
+  mock_openmp(f$bundled, f$loaded, check = function(...)
+    stop(structure(list(message = "interrupted", call = NULL),
+                   class = c("interrupt", "condition"))))
+  expect_true(tryCatch(spacyr:::resolve_openmp_conflict("python"),
+                       interrupt = function(e) TRUE))
+  expect_false(file.exists(f$stamp))
+  # the link, which this session did not make, stays for the next to test
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+  mock_openmp(f$bundled, f$loaded, check = counted)
+  expect_silent(spacyr:::resolve_openmp_conflict("python"))
+  expect_identical(probes$n, 1L)
+  expect_true(file.exists(f$stamp))
+
+  f <- setup()
+  mock_openmp(f$bundled, f$loaded, check = fails)
+  expect_error(spacyr:::resolve_openmp_conflict("python"),
+               "PyTorch's own runtime was put back")
+  expect_true(untouched(f))
+})
+
+test_that("the record is removed before the runtime is changed", {
+  skip_without_links()
+  local_fix(NULL)
+  f <- openmp_fixture()
+  writeLines("the record of an earlier test", f$stamp)
+  mock_openmp(f$bundled, f$loaded)
+  real_link <- spacyr:::openmp_link
+  recorded_at_link <- NA
+  local_mocked_bindings(openmp_link = function(bundled, target) {
+    recorded_at_link <<- file.exists(f$stamp)
+    real_link(bundled, target)
+  }, .package = "spacyr")
+  suppressMessages(spacyr:::resolve_openmp_conflict("python"))
+  expect_false(recorded_at_link)
+  expect_true(file.exists(f$stamp))
+
+  # a record that cannot be removed stops the change
+  f <- openmp_fixture()
+  mock_openmp(f$bundled, f$loaded)
+  local_mocked_bindings(openmp_unmark = function(bundled) FALSE, .package = "spacyr")
+  expect_error(spacyr:::resolve_openmp_conflict("python"), "could not be removed")
+  expect_false(spacyr:::is_link(f$bundled))
+})
+
+test_that("a link that this session has tested is used even if no record was written", {
+  skip_without_links()
+  local_fix(NULL)
+  f <- openmp_fixture()
+  mock_openmp(f$bundled, f$loaded, check = counted)
+  local_mocked_bindings(openmp_mark_verified = function(omp, bundled) invisible(FALSE),
+                        .package = "spacyr")
+  expect_message(expect_true(spacyr:::resolve_openmp_conflict("python")),
+                 "replaced by a link")
+  expect_identical(probes$n, 1L)
+  expect_false(file.exists(f$stamp))
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+})
+
+# A link without a backup of torch's own runtime -----------------------
+
+# a link made by hand, as with `ln -sf`: torch's own runtime is gone
+hand_made_link <- function(dangling = FALSE) {
+  f <- openmp_fixture()
+  f$other <- file.path(dirname(f$loaded), "another-libomp.dylib")
+  if (!dangling) writeLines("another runtime", f$other)
+  file.remove(f$bundled)
+  file.symlink(f$other, f$bundled)
+  f
+}
+
+test_that("a link without a backup is pointed at the loaded runtime", {
+  skip_without_links()
+  local_fix(NULL)
+  for (dangling in c(FALSE, TRUE)) {
+    f <- hand_made_link(dangling)
+    mock_openmp(f$bundled, f$loaded, check = counted)
+    msg <- tryCatch(spacyr:::resolve_openmp_conflict("python"),
+                    message = function(m) conditionMessage(m))
+    expect_match(msg, "replaced by a link", fixed = TRUE)
+    # there is no original to speak of
+    expect_false(grepl("original is kept", msg, fixed = TRUE))
+    spacyr:::openmp_release()
+    f <- hand_made_link(dangling)
+    mock_openmp(f$bundled, f$loaded, check = counted)
+    expect_true(suppressMessages(spacyr:::resolve_openmp_conflict("python")))
+    expect_identical(Sys.readlink(f$bundled), f$loaded)
+    expect_identical(probes$n, 1L)
+    expect_false(file.exists(f$backup))
+    # the link it was is kept only until the test has passed
+    expect_false(spacyr:::is_link(f$previous))
+    expect_true(file.exists(f$stamp))
+    expect_true(no_staging(f))
+  }
+})
+
+test_that("the link that was replaced comes back when torch fails its test", {
+  skip_without_links()
+  local_fix(NULL)
+  for (dangling in c(FALSE, TRUE)) {
+    # the test fails
+    f <- hand_made_link(dangling)
+    kept_during_test <- NA
+    mock_openmp(f$bundled, f$loaded, check = function(python, ...) {
+      kept_during_test <<- identical(Sys.readlink(f$previous), f$other) &&
+        identical(Sys.readlink(f$bundled), f$loaded)
+      fails(python, ...)
+    })
+    err <- expect_error(spacyr:::resolve_openmp_conflict("python"),
+                        "failed a test of loading and computing with")
+    expect_match(conditionMessage(err), "put back as it was before", fixed = TRUE)
+    expect_match(conditionMessage(err), "Reinstall torch", fixed = TRUE)
+    # while the test ran, the link it was stood beside the new one
+    expect_true(kept_during_test)
+    expect_identical(Sys.readlink(f$bundled), f$other)
+    expect_false(spacyr:::is_link(f$previous))
+    expect_false(file.exists(f$stamp))
+    expect_false(file.exists(f$backup))
+    expect_true(no_staging(f))
+
+    # the test is interrupted
+    f <- hand_made_link(dangling)
+    mock_openmp(f$bundled, f$loaded, check = function(...)
+      stop(structure(list(message = "interrupted", call = NULL),
+                     class = c("interrupt", "condition"))))
+    expect_true(tryCatch(spacyr:::resolve_openmp_conflict("python"),
+                         interrupt = function(e) TRUE))
+    expect_identical(Sys.readlink(f$bundled), f$other)
+    expect_false(spacyr:::is_link(f$previous))
+    expect_false(file.exists(f$stamp))
+  }
+})
+
+test_that("a later session recovers a change whose session ended during the test", {
+  skip_without_links()
+  local_fix(NULL)
+  # as the session that ended left it: the new link, the link it was beside
+  # it, and no record of a test
+  interrupted_change <- function() {
+    f <- hand_made_link()
+    spacyr:::openmp_link(f$bundled, f$loaded)
+    expect_identical(Sys.readlink(f$bundled), f$loaded)
+    expect_identical(Sys.readlink(f$previous), f$other)
+    f
+  }
+  # the test passes now: the new link stays
+  f <- interrupted_change()
+  mock_openmp(f$bundled, f$loaded, check = counted)
+  expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+  expect_identical(probes$n, 1L)
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+  expect_false(spacyr:::is_link(f$previous))
+  expect_true(file.exists(f$stamp))
+
+  # the test fails: the link is again what it was before the other session
+  f <- interrupted_change()
+  mock_openmp(f$bundled, f$loaded, check = fails)
+  expect_error(spacyr:::resolve_openmp_conflict("python"), "put back as it was before")
+  expect_identical(Sys.readlink(f$bundled), f$other)
+  expect_false(spacyr:::is_link(f$previous))
+
+  # a second change before any test has passed keeps the first link kept
+  f <- interrupted_change()
+  third <- file.path(dirname(f$loaded), "third-libomp.dylib")
+  writeLines("a third runtime", third)
+  spacyr:::openmp_link(f$bundled, third)
+  expect_identical(Sys.readlink(f$bundled), third)
+  expect_identical(Sys.readlink(f$previous), f$other)
+})
+
+test_that("a link with no backup and nothing kept is left as it is when torch fails", {
+  skip_without_links()
+  local_fix(NULL)
+  # made by hand, and pointing to the loaded runtime already
+  f <- openmp_fixture()
+  file.remove(f$bundled)
+  file.symlink(f$loaded, f$bundled)
+  mock_openmp(f$bundled, f$loaded, check = fails)
+  err <- expect_error(spacyr:::resolve_openmp_conflict("python"), "left as it is")
+  expect_match(conditionMessage(err), "Reinstall torch", fixed = TRUE)
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+})
+
+test_that("a failed step of replacing a link without a backup leaves it as it was", {
+  skip_without_links()
+  f <- hand_made_link()
+  rename <- base::file.rename
+  link <- spacyr:::openmp_link
+  environment(link) <- list2env(list(file.rename = function(from, to) {
+    if (identical(to, f$bundled)) return(FALSE)
+    rename(from, to)
+  }), parent = environment(link))
+  err <- expect_error(link(f$bundled, f$loaded), "could not be put in place")
+  expect_identical(Sys.readlink(f$bundled), f$other)
+  expect_false(spacyr:::is_link(f$previous))
+  expect_true(no_staging(f))
+
+  # what is in the way is named, and writing is not blamed for it
+  f <- hand_made_link()
+  writeLines("in the way", f$previous)
+  err <- expect_error(spacyr:::openmp_link(f$bundled, f$loaded), "in the way")
+  expect_false(grepl("Check that you can write", conditionMessage(err), fixed = TRUE))
+  expect_identical(Sys.readlink(f$bundled), f$other)
+  f <- openmp_fixture()
+  err <- expect_error(spacyr:::openmp_link(f$bundled, file.path(tempdir(), "no-runtime")),
+                      "the target is not a regular file")
+  expect_false(grepl("Check that you can write", conditionMessage(err), fixed = TRUE))
+  expect_true(untouched(f))
 })
 
 test_that("untrusted backups and failed restore renames are rejected", {
@@ -537,6 +945,287 @@ test_that("R's runtime is linked by the path that does not name R's version", {
     spacyr:::openmp_link_target(module, f$loaded,
                                 r_runtime = file.path(tempdir(), "none")),
     f$loaded)
+})
+
+# The lock and the record, with the Python module itself ---------------
+
+# the Python module as spacy_initialize() loads it, or skip
+real_openmp_module <- function() {
+  skip_on_cran()
+  skip_on_os("windows")
+  skip_if_not(spacy_is_installed())
+  skip_if(methods::is(try(spacy_initialize(), silent = TRUE), "try-error"),
+          "Can't initialize")
+  spacy_finalize()
+  spacyr:::load_spacyr_module("spacyr_openmp")
+}
+
+# Another process, which locks a directory with the module, says so by
+# creating the file `ready`, and holds the lock for some seconds or until it
+# is killed. Returns the name of a file with its output.
+other_process_locks <- function(directory, exclusive, seconds, ready) {
+  code <- paste(c(
+    "import sys, time",
+    "sys.path.insert(0, sys.argv[1])",
+    "import spacyr_openmp as omp",
+    "fd = omp.lock_open(sys.argv[2])",
+    "assert omp.lock_try(fd, sys.argv[3] == 'exclusive')",
+    "open(sys.argv[5], 'w').close()",
+    "time.sleep(float(sys.argv[4]))"), collapse = "; ")
+  log <- tempfile("lock-holder")
+  system2(reticulate::py_config()$python,
+          c("-c", shQuote(code), shQuote(system.file("python", package = "spacyr")),
+            shQuote(directory), if (exclusive) "exclusive" else "shared", seconds,
+            shQuote(ready)),
+          wait = FALSE, stdout = log, stderr = log)
+  started <- Sys.time()
+  while (!file.exists(ready) && difftime(Sys.time(), started, units = "secs") < 20)
+    Sys.sleep(0.05)
+  if (!file.exists(ready))
+    stop("the other process did not lock: ", paste(readLines(log), collapse = "\n"))
+  log
+}
+
+test_that("sessions share the lock, and a session that changes the runtime excludes them", {
+  omp <- real_openmp_module()
+  f <- openmp_fixture()
+  before <- list.files(dirname(f$bundled), all.files = TRUE, no.. = TRUE)
+
+  # another process holds the lock exclusively
+  ready <- tempfile("ready")
+  other_process_locks(dirname(f$bundled), exclusive = TRUE, seconds = 3, ready)
+  expect_error(spacyr:::openmp_lock(omp, f$bundled, exclusive = FALSE, wait = 0.3),
+               "Another process has been changing")
+  expect_error(spacyr:::openmp_lock(omp, f$bundled, exclusive = TRUE, wait = 0.3),
+               "Another process has been changing")
+  # until it ends: the lock is then free, whatever its age, with nothing to
+  # clean up
+  lock <- spacyr:::openmp_lock(omp, f$bundled, exclusive = TRUE, wait = 10)
+  expect_false(is.null(lock))
+
+  # this session's exclusive lock keeps another process out, and its shared
+  # lock lets it in
+  expect_false(omp$lock_try(omp$lock_open(dirname(f$bundled)), FALSE))
+  lock <- spacyr:::openmp_lock(omp, f$bundled, exclusive = FALSE, lock = lock)
+  ready <- tempfile("ready")
+  other_process_locks(dirname(f$bundled), exclusive = FALSE, seconds = 2, ready)
+  # while they share it, neither can change the runtime
+  expect_error(spacyr:::openmp_lock(omp, f$bundled, exclusive = TRUE, wait = 0.3, lock = lock),
+               "Another process has been changing")
+  spacyr:::openmp_unlock(lock)
+
+  # locking leaves nothing in the directory
+  expect_identical(list.files(dirname(f$bundled), all.files = TRUE, no.. = TRUE), before)
+})
+
+test_that("a lock ends with its process, and needs no right to write", {
+  omp <- real_openmp_module()
+  f <- openmp_fixture()
+  # the holder is killed while it holds the lock
+  ready <- tempfile("ready")
+  other_process_locks(dirname(f$bundled), exclusive = TRUE, seconds = 60, ready)
+  expect_error(spacyr:::openmp_lock(omp, f$bundled, exclusive = TRUE, wait = 0.3),
+               "Another process has been changing")
+  system2("pkill", c("-f", shQuote(ready)))
+  lock <- spacyr:::openmp_lock(omp, f$bundled, exclusive = TRUE, wait = 10)
+  expect_false(is.null(lock))
+  spacyr:::openmp_unlock(lock)
+
+  # an environment that this user cannot write to: its directory can be
+  # locked all the same, so its users wait for whoever changes it
+  Sys.chmod(dirname(f$bundled), "0555")
+  on.exit(Sys.chmod(dirname(f$bundled), "0755"), add = TRUE)
+  skip_if(file.access(dirname(f$bundled), 2) == 0, "directory is writable")
+  ready <- tempfile("ready")
+  other_process_locks(dirname(f$bundled), exclusive = TRUE, seconds = 2, ready)
+  expect_error(spacyr:::openmp_lock(omp, f$bundled, exclusive = FALSE, wait = 0.3),
+               "Another process has been changing")
+  lock <- spacyr:::openmp_lock(omp, f$bundled, exclusive = FALSE, wait = 10)
+  expect_false(is.null(lock))
+  spacyr:::openmp_unlock(lock)
+
+  # a directory that is not there cannot be locked
+  expect_error(spacyr:::openmp_lock(omp, file.path(tempdir(), "none", "libomp.dylib"),
+                                    exclusive = FALSE), "cannot be locked")
+})
+
+# Several sessions that find the conflict at the same time, as when parallel
+# workers start: each shares the lock, and all want it exclusively. Run as R
+# processes of their own, with the module's lock and mocked runtimes.
+test_that("sessions that start together all get through, one making the change", {
+  omp <- real_openmp_module()
+  f <- openmp_fixture()
+  python <- reticulate::py_config()$python
+  functions <- grep("^openmp_|^is_link$|^resolve_openmp_conflict$|^managed_env_dir$",
+                    ls(asNamespace("spacyr"), all.names = TRUE), value = TRUE)
+  definitions <- unlist(lapply(functions, function(name)
+    c(paste0(name, " <-"), deparse(get(name, asNamespace("spacyr"))))))
+  script <- tempfile(fileext = ".R")
+  writeLines(c(
+    paste0(".libPaths(", paste(deparse(.libPaths()), collapse = ""), ")"),
+    definitions,
+    "args <- commandArgs(TRUE)",
+    "omp <- reticulate::import_from_path('spacyr_openmp', path = args[1])",
+    "spacyr_env <- new.env()",
+    "load_spacyr_module <- function(name) omp",
+    "module <- list(torch_runtime = function() args[2],",
+    "               loaded_runtimes = function() list(args[3]),",
+    "               torch_imported = function() FALSE)",
+    "for (name in names(module)) omp[[name]] <- module[[name]]",
+    "openmp_env_managed <- function(bundled) TRUE",
+    # the test of torch takes a moment, and loading spaCy afterwards another
+    "openmp_check_torch <- function(python, ...) {",
+    "  Sys.sleep(0.5)",
+    "  cat('tested\\n')",
+    "  list(ok = TRUE, timed_out = FALSE, output = character())",
+    "}",
+    "started <- Sys.time()",
+    "linked <- suppressMessages(resolve_openmp_conflict('python', wait = 60))",
+    "Sys.sleep(0.5)",
+    "openmp_release()",
+    "cat(if (linked) 'linked' else 'found', 'in',",
+    "    round(as.numeric(difftime(Sys.time(), started, units = 'secs')), 1), '\\n')"),
+    script)
+  logs <- replicate(4, tempfile("session"))
+  old <- Sys.getenv("RETICULATE_PYTHON", unset = NA)
+  on.exit(if (is.na(old)) Sys.unsetenv("RETICULATE_PYTHON")
+          else Sys.setenv(RETICULATE_PYTHON = old), add = TRUE)
+  Sys.setenv(RETICULATE_PYTHON = python)
+  for (log in logs)
+    system2(file.path(R.home("bin"), "Rscript"),
+            c("--vanilla", shQuote(script),
+              shQuote(c(system.file("python", package = "spacyr"), f$bundled, f$loaded))),
+            wait = FALSE, stdout = log, stderr = log)
+  finished <- function() all(vapply(logs, function(log)
+    file.exists(log) && any(grepl("^(linked|found) in ", readLines(log, warn = FALSE))) ||
+      any(grepl("^Error|Execution halted", readLines(log, warn = FALSE))), logical(1)))
+  started <- Sys.time()
+  while (!finished() && difftime(Sys.time(), started, units = "secs") < 90) Sys.sleep(0.2)
+  out <- lapply(logs, readLines, warn = FALSE)
+  info <- paste(unlist(out), collapse = "\n")
+  results <- unlist(lapply(out, grep, pattern = "^(linked|found) in ", value = TRUE))
+  # every session got through, in far less than the time it would wait
+  expect_length(results, length(logs))
+  expect_identical(sum(startsWith(results, "linked")), 1L, info = info)
+  # and only the one that made the change tested it
+  expect_identical(sum(unlist(out) == "tested"), 1L, info = info)
+  seconds <- as.numeric(sub("^(linked|found) in ", "", results))
+  expect_true(all(seconds < 30), info = info)
+  expect_identical(Sys.readlink(f$bundled), f$loaded)
+  expect_identical(readLines(f$backup), "torch's runtime")
+  expect_true(file.exists(f$stamp))
+  expect_true(no_staging(f))
+})
+
+test_that("a session waits for another's change and its test, or its undoing", {
+  omp <- real_openmp_module()
+  local_fix(NULL)
+  for (undone in c(FALSE, TRUE)) {
+    f <- openmp_fixture()
+    ready <- tempfile("ready")
+    done <- tempfile("done")
+    # another process replaces the runtime by a link under the exclusive
+    # lock, takes a while over its test, and then leaves the link or puts
+    # torch's own runtime back
+    code <- paste(c(
+      "import os, sys, time",
+      "sys.path.insert(0, sys.argv[1])",
+      "import spacyr_openmp as omp",
+      "bundled, loaded, ready, done, undone = sys.argv[2:7]",
+      "fd = omp.lock_open(os.path.dirname(bundled))",
+      "assert omp.lock_try(fd, True)",
+      "os.rename(bundled, bundled + '.orig')",
+      "os.symlink(loaded, bundled)",
+      "open(ready, 'w').close()",
+      "time.sleep(1.5)",
+      "undone == 'TRUE' and os.replace(bundled + '.orig', bundled)",
+      "open(done, 'w').close()"), collapse = "; ")
+    log <- tempfile("writer")
+    system2(reticulate::py_config()$python,
+            c("-c", shQuote(code), shQuote(system.file("python", package = "spacyr")),
+              shQuote(c(f$bundled, f$loaded, ready, done)), as.character(undone)),
+            wait = FALSE, stdout = log, stderr = log)
+    started <- Sys.time()
+    while (!file.exists(ready) && difftime(Sys.time(), started, units = "secs") < 20)
+      Sys.sleep(0.02)
+    expect_true(file.exists(ready), info = paste(readLines(log), collapse = "\n"))
+    if (!file.exists(ready)) next
+
+    # this session: the mocked runtimes, and the module's own lock
+    module <- mock_module(f$bundled, f$loaded)
+    module[c("lock_open", "lock_try", "lock_close")] <-
+      list(omp$lock_open, omp$lock_try, omp$lock_close)
+    finished_first <- NA
+    mock_openmp(f$bundled, f$loaded, module = module, check = function(python, ...) {
+      finished_first <<- file.exists(done)
+      counted(python, ...)
+    })
+    if (undone) expect_message(spacyr:::resolve_openmp_conflict("python"), "replaced by a link")
+    else expect_silent(expect_false(spacyr:::resolve_openmp_conflict("python")))
+    # it did not look at the link while the other process was at work
+    expect_true(file.exists(done))
+    expect_true(finished_first)
+    expect_identical(probes$n, 1L)
+    expect_identical(Sys.readlink(f$bundled), f$loaded)
+    expect_identical(readLines(f$backup), "torch's runtime")
+    spacyr:::openmp_release()
+  }
+})
+
+test_that("the Python module describes what a test of torch vouches for", {
+  omp <- real_openmp_module()
+  f <- openmp_fixture()
+  describe <- function() as.character(unlist(omp$fingerprint(f$bundled)))
+  # a file's time of change can be too coarse to tell two writes apart
+  rewrite <- function(path, text) {
+    writeLines(text, path)
+    Sys.setFileTime(path, Sys.time() + sample(100:10000, 1))
+  }
+  spacyr:::openmp_link(f$bundled, f$loaded)
+  first <- describe()
+  expect_true(length(first) > 4)
+  expect_identical(describe(), first)
+  expect_true(any(grepl(basename(f$library), first, fixed = TRUE)))
+  # what spacyr keeps beside the runtime is not part of it
+  writeLines("a record", f$stamp)
+  file.symlink(f$loaded, f$previous)
+  writeLines("staged", file.path(dirname(f$bundled), ".spacyr-openmp-1"))
+  expect_identical(describe(), first)
+
+  rewrite(f$loaded, "a newer R's runtime")
+  second <- describe()
+  expect_false(identical(second, first))
+  rewrite(f$library, "a newer library")
+  third <- describe()
+  expect_false(identical(third, second))
+  rewrite(f$backup, "another original")
+  fourth <- describe()
+  expect_false(identical(fourth, third))
+  writeLines("a new library", file.path(dirname(f$bundled), "libtorch_new.dylib"))
+  fifth <- describe()
+  expect_false(identical(fifth, fourth))
+  # the same runtime by another path
+  other <- file.path(dirname(f$loaded), "other-name.dylib")
+  file.link(f$loaded, other)
+  file.remove(f$bundled)
+  file.symlink(other, f$bundled)
+  expect_false(identical(describe(), fifth))
+  # a link without its target has nothing to describe
+  file.remove(f$bundled)
+  file.symlink(file.path(dirname(f$loaded), "gone"), f$bundled)
+  expect_null(omp$fingerprint(f$bundled))
+
+  # the record, written and read with the module's description
+  f <- openmp_fixture()
+  spacyr:::openmp_link(f$bundled, f$loaded)
+  expect_false(spacyr:::openmp_verified(omp, f$bundled))
+  expect_true(spacyr:::openmp_mark_verified(omp, f$bundled))
+  expect_true(spacyr:::openmp_verified(omp, f$bundled))
+  expect_true(no_staging(f))
+  rewrite(f$loaded, "a newer R's runtime")
+  expect_false(spacyr:::openmp_verified(omp, f$bundled))
+  expect_true(spacyr:::openmp_unmark(f$bundled))
+  expect_false(file.exists(f$stamp))
 })
 
 test_that("the Python module finds runtimes without importing torch", {

@@ -19,7 +19,6 @@ Depends:
     methods
 Imports:
     data.table,
-    filelock,
     reticulate (>= 1.31)
 Suggests:
     dplyr,
