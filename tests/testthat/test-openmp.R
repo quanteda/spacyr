@@ -1057,41 +1057,54 @@ test_that("a lock ends with its process, and needs no right to write", {
 
 # Several sessions that find the conflict at the same time, as when parallel
 # workers start: each shares the lock, and all want it exclusively. Run as R
-# processes of their own, with the module's lock and mocked runtimes.
+# processes of their own, with the module's lock and the fixture's runtimes.
 test_that("sessions that start together all get through, one making the change", {
   omp <- real_openmp_module()
   f <- openmp_fixture()
   python <- reticulate::py_config()$python
-  functions <- grep("^openmp_|^is_link$|^resolve_openmp_conflict$|^managed_env_dir$",
-                    ls(asNamespace("spacyr"), all.names = TRUE), value = TRUE)
-  definitions <- unlist(lapply(functions, function(name)
-    c(paste0(name, " <-"), deparse(get(name, asNamespace("spacyr"))))))
+  # Each session loads the copy of spacyr under test, and replaces in its
+  # namespace what stands for the environment. (Copies of the functions as
+  # text would not do: once instrumented to measure coverage, their text no
+  # longer parses to the same code.)
   script <- tempfile(fileext = ".R")
   writeLines(c(
     paste0(".libPaths(", paste(deparse(.libPaths()), collapse = ""), ")"),
-    definitions,
     "args <- commandArgs(TRUE)",
+    "if (nzchar(args[4])) pkgload::load_all(args[4], quiet = TRUE) else library(spacyr)",
+    "ns <- asNamespace('spacyr')",
+    "replace <- function(name, value) {",
+    "  unlockBinding(name, ns)",
+    "  assign(name, value, envir = ns)",
+    "  lockBinding(name, ns)",
+    "}",
+    # the module's own lock, description of files and comparison of files,
+    # with the runtimes of the fixture
     "omp <- reticulate::import_from_path('spacyr_openmp', path = args[1])",
-    "spacyr_env <- new.env()",
-    "load_spacyr_module <- function(name) omp",
     "module <- list(torch_runtime = function() args[2],",
     "               loaded_runtimes = function() list(args[3]),",
-    "               torch_imported = function() FALSE)",
-    "for (name in names(module)) omp[[name]] <- module[[name]]",
-    "openmp_env_managed <- function(bundled) TRUE",
+    "               torch_imported = function() FALSE,",
+    "               same_file = omp$same_file, fingerprint = omp$fingerprint,",
+    "               lock_open = omp$lock_open, lock_try = omp$lock_try,",
+    "               lock_unlock = omp$lock_unlock, lock_close = omp$lock_close)",
+    "replace('load_spacyr_module', function(name = 'spacyr_bridge') module)",
+    "replace('openmp_env_managed', function(bundled) TRUE)",
     # the test of torch takes a moment, and loading spaCy afterwards another
-    "openmp_check_torch <- function(python, ...) {",
+    "replace('openmp_check_torch', function(python, ...) {",
     "  Sys.sleep(0.5)",
     "  cat('tested\\n')",
     "  list(ok = TRUE, timed_out = FALSE, output = character())",
-    "}",
+    "})",
     "started <- Sys.time()",
-    "linked <- suppressMessages(resolve_openmp_conflict('python', wait = 60))",
+    "linked <- suppressMessages(ns$resolve_openmp_conflict('python', wait = 60))",
     "Sys.sleep(0.5)",
-    "openmp_release()",
+    "ns$openmp_release()",
     "cat(if (linked) 'linked' else 'found', 'in',",
     "    round(as.numeric(difftime(Sys.time(), started, units = 'secs')), 1), '\\n')"),
     script)
+  # the copy of spacyr under test: its source when loaded by devtools
+  ns <- asNamespace("spacyr")
+  source_dir <- if (exists(".__DEVTOOLS__", envir = ns, inherits = FALSE))
+    getNamespaceInfo(ns, "path") else ""
   logs <- replicate(4, tempfile("session"))
   old <- Sys.getenv("RETICULATE_PYTHON", unset = NA)
   on.exit(if (is.na(old)) Sys.unsetenv("RETICULATE_PYTHON")
@@ -1100,7 +1113,8 @@ test_that("sessions that start together all get through, one making the change",
   for (log in logs)
     system2(file.path(R.home("bin"), "Rscript"),
             c("--vanilla", shQuote(script),
-              shQuote(c(system.file("python", package = "spacyr"), f$bundled, f$loaded))),
+              shQuote(c(system.file("python", package = "spacyr"), f$bundled, f$loaded,
+                        source_dir))),
             wait = FALSE, stdout = log, stderr = log)
   finished <- function() all(vapply(logs, function(log)
     any(grepl("^(linked|found) in |^Error|Execution halted", read_log(log))), logical(1)))
