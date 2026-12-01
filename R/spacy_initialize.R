@@ -98,6 +98,14 @@
 #' used it can then hang. Leave the setting at `"false"` whenever that can
 #' happen.
 #'
+#' PyTorch's warning that `torch.jit.script` is deprecated is not shown while
+#' the model is loaded. A library that transformer pipelines such as
+#' `en_core_web_trf` require calls that function, so the warning would come
+#' with every such pipeline, whatever the user does. On Python 3.14 or later,
+#' PyTorch warns instead that `torch.jit.script` is not supported and may
+#' break, and that warning is shown: an environment with an earlier version
+#' of Python avoids it.
+#'
 #' @section OpenMP on macOS:
 #' R for macOS has its own copy of the OpenMP runtime, `libomp.dylib`, which
 #' packages such as \pkg{data.table} load, and PyTorch, which transformer

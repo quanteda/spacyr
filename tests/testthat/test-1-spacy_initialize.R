@@ -332,3 +332,41 @@ test_that("spacy_initialize ignores a cached module with the same name", {
   expect_identical(nrow(spacy_parse("One two.")), 3L)
   spacy_finalize()
 })
+
+test_that("loading a model hides only the deprecation warning of torch.jit.script", {
+  skip_on_cran()
+  skip_on_os("solaris")
+  try(spacy_finalize(), silent = TRUE)
+  try_spacy_initialize()
+  comp <- reticulate::import_from_path("spacyr_test_components",
+                                       path = test_path("python"))
+  all_three <- c(comp$TORCHSCRIPT_DEPRECATED, comp$TORCHSCRIPT_UNSUPPORTED,
+                 comp$OTHER_WARNING)
+  recorder <- comp$WarningRecorder()
+  recording <- FALSE
+  path <- tempfile("spacyr-warner")
+  on.exit({
+    if (recording) recorder$stop()
+    unlink(path, recursive = TRUE)
+    try(spacy_finalize(), silent = TRUE)
+  })
+
+  # a pipeline whose component gives the warnings when it is created
+  recorder$start(); recording <- TRUE
+  nlp <- spacyr:::spacyr_env$nlp
+  nlp$add_pipe("spacyr_test_warner", last = TRUE)
+  shown <- unlist(recorder$stop()); recording <- FALSE
+  expect_true(all(all_three %in% shown))
+  nlp$to_disk(path)
+  rm(nlp)
+  spacy_finalize()
+
+  # and so when it is loaded, where the deprecation is not shown
+  recorder$start(); recording <- TRUE
+  expect_message(spacy_initialize(path), "successfully")
+  shown <- unlist(recorder$stop()); recording <- FALSE
+  expect_false(comp$TORCHSCRIPT_DEPRECATED %in% shown)
+  expect_true(comp$TORCHSCRIPT_UNSUPPORTED %in% shown)
+  expect_true(comp$OTHER_WARNING %in% shown)
+  expect_true(spacyr:::spacyr_env$nlp$has_pipe("spacyr_test_warner"))
+})

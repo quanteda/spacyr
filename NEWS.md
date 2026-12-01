@@ -67,6 +67,7 @@ Most code written for 1.4.0 runs unchanged. These changes can need attention; ea
     * A TIF data.frame whose `text` column is a factor, as `data.frame()` made it by default before R 4.0, is now accepted. Previously it failed with "no applicable method". (A factor `doc_id` column already worked.)
     * A document name that is `NA` now gives the error "Some docnames are missing." Previously it failed with "missing value where TRUE/FALSE needed".
     * An empty character vector no longer gives a warning that two documents (`text1` and `text0`) were left out.
+* `spacy_initialize()` no longer shows PyTorch's warning that `torch.jit.script` is deprecated, which came with every transformer pipeline such as `en_core_web_trf` on Python 3.13 or earlier: a library that those pipelines require calls the function, so nothing the user does avoids the warning. PyTorch's other warning for it, that `torch.jit.script` is not supported on Python 3.14 or later and may break, is still shown, since an environment with an earlier version of Python avoids it.
 
 ## Bug fixes
 

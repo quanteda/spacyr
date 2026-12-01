@@ -13,16 +13,29 @@ import random
 import contextlib
 import re
 import html
+import warnings
 
 # This module is loaded by spacy_initialize() with reticulate::import_from_path().
 # It keeps no state of its own: R holds the pipeline returned by load_model()
 # and passes it, and all other values, as arguments.
 
+# PyTorch warns that torch.jit.script is deprecated when a library calls it,
+# as curated-transformers does when it is imported for a transformer pipeline
+# such as en_core_web_trf. Nothing the user does can avoid the warning, since
+# the pipeline requires that library, so it is not shown. On Python 3.14 or
+# later the warning says instead that torch.jit.script is not supported and
+# may break; that one is shown, since an environment with an earlier Python
+# avoids it. The pattern is matched at the start of the message.
+_TORCHSCRIPT_DEPRECATED = r"`torch\.jit\.script` is deprecated"
+
 def load_model(model, entity = True, max_length = None):
-    if not entity:
-        nlp = spacy.load(model, disable = ['ner'])
-    else:
-        nlp = spacy.load(model)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message = _TORCHSCRIPT_DEPRECATED,
+                                category = FutureWarning)
+        if not entity:
+            nlp = spacy.load(model, disable = ['ner'])
+        else:
+            nlp = spacy.load(model)
     if max_length is not None:
         nlp.max_length = int(max_length)
     return nlp

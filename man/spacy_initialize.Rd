@@ -119,6 +119,14 @@ worker of \code{parallel::mclapply()}, or of \code{n_process} greater than 1 whe
 workers are started by fork, that uses \strong{tokenizers} after the parent has
 used it can then hang. Leave the setting at \code{"false"} whenever that can
 happen.
+
+PyTorch's warning that \code{torch.jit.script} is deprecated is not shown while
+the model is loaded. A library that transformer pipelines such as
+\code{en_core_web_trf} require calls that function, so the warning would come
+with every such pipeline, whatever the user does. On Python 3.14 or later,
+PyTorch warns instead that \code{torch.jit.script} is not supported and may
+break, and that warning is shown: an environment with an earlier version
+of Python avoids it.
 }
 \section{OpenMP on macOS}{
 
