@@ -143,12 +143,25 @@
 #'
 #' After making the link, `spacy_initialize()` tests PyTorch with R's runtime
 #' in a separate Python process, by importing it and computing with two
-#' threads. If the test fails or does not finish, PyTorch's own runtime is put
+#' threads, with a 180-second time limit. Existing links are tested again,
+#' including after a previous repair was interrupted. If the test fails,
+#' cannot be started, or does not finish, PyTorch's own runtime is put
 #' back and `spacy_initialize()` stops with an error, whatever the reason for
 #' the failure: an error is preferable to the end of the R session. Should the
 #' runtime not be put back, the error says so and how to do it. R processes
 #' that start spaCy in the same environment at the same time take turns at
-#' making the change. To undo it, rename `libomp.dylib.orig` to
+#' checking, making and testing the change, using an operating-system lock
+#' that is released if its owner exits. The empty file
+#' `libomp.dylib.spacyr-lock` stays beside the runtime and must not be deleted
+#' while any R session uses the environment. A session waits up to 300 seconds
+#' for the lock, then stops with an error. This lock coordinates spacyr
+#' sessions; stop them before updating PyTorch with another tool.
+#'
+#' The replacement and its backup are staged in the same directory and
+#' renamed into place, with each operation checked. A failed replacement
+#' leaves the previous runtime and backup in place. A dangling link that
+#' cannot be repaired also stops initialization. To undo a completed repair,
+#' first stop sessions using the environment, then rename `libomp.dylib.orig` to
 #' `libomp.dylib`, replacing the link.
 #' @seealso [as_entity_patterns()]
 #' @examples

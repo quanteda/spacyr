@@ -21,47 +21,65 @@ resolve_openmp_conflict <- function(python = reticulate::py_config()$python) {
   omp <- load_spacyr_module("spacyr_openmp")
   bundled <- omp$torch_runtime()
   if (is.null(bundled)) return(invisible(FALSE))
-  state <- openmp_state(omp, bundled)
-  if (state$status == "ok") return(invisible(FALSE))
-  # with torch already imported, both runtimes are in use: nothing to gain
+  # An existing link may belong to a repair whose probe is still running.
+  # Wait for its owner before accepting it, even if it currently looks safe.
   if (omp$torch_imported()) return(invisible(FALSE))
-
   fix <- openmp_fix_option()
-  if (!(fix == "always" || (fix == "auto" && openmp_env_managed(bundled)))) {
-    # a link without its target cannot be loaded, so it ends no session
-    if (state$status == "dangling") return(invisible(FALSE))
+  allowed <- fix == "always" || (fix == "auto" && openmp_env_managed(bundled))
+  state <- openmp_state(omp, bundled)
+  if (file.exists(openmp_lock_path(bundled)) ||
+      (allowed && (state$status != "ok" || is_link(bundled)))) {
+    lock <- openmp_lock(bundled)
+    on.exit(filelock::unlock(lock), add = TRUE)
+    state <- openmp_state(omp, bundled)
+  }
+  if (state$status == "ok" && !is_link(bundled)) return(invisible(FALSE))
+
+  if (state$status != "ok" && !allowed) {
+    if (state$status == "dangling")
+      stop("PyTorch's OpenMP runtime is a dangling link at ", bundled,
+           ". spaCy was not loaded. Reinstall torch, or allow repair with ",
+           "options(spacyr.openmp.fix = \"always\").", call. = FALSE)
     stop(openmp_refusal(bundled, state$loaded[1],
                         openmp_link_target(omp, state$loaded[1]), fix),
          call. = FALSE)
   }
 
-  lock <- openmp_lock(bundled)
-  on.exit(unlink(lock, recursive = TRUE), add = TRUE)
-  # another process may have made the change while this one waited
-  state <- openmp_state(omp, bundled)
-  if (state$status == "ok") return(invisible(FALSE))
-
-  if (!length(state$loaded)) {
-    # a link without its target, and no runtime to link to: torch's own
+  if (state$status == "dangling" && !length(state$loaded)) {
     if (!openmp_restore(bundled))
-      warning("PyTorch's OpenMP runtime, ", bundled, ", is a link to a file ",
-              "that no longer exists, and PyTorch's own could not be put back",
-              openmp_restore_hint(bundled), call. = FALSE)
+      stop("PyTorch's OpenMP runtime, ", bundled, ", is a dangling link, ",
+           "and PyTorch's own could NOT be put back",
+           openmp_restore_hint(bundled), ". spaCy was not loaded.", call. = FALSE)
     return(invisible(FALSE))
   }
 
-  target <- openmp_link_target(omp, state$loaded[1])
-  openmp_link(bundled, target)
-  check <- openmp_check_torch(python)
-  if (!check$ok) {
-    restored <- openmp_restore(bundled)
-    stop("PyTorch in this Python environment has its own OpenMP runtime, ",
-         "which would end the R session when loaded alongside the one that R ",
-         "has loaded (", target, "). spacyr replaced it by a link to R's, but ",
-         if (check$timed_out) "a test of PyTorch with it did not finish in time"
-         else "PyTorch then failed a test of loading and computing with it",
+  repaired <- state$status != "ok"
+  rollback <- FALSE
+  on.exit(suspendInterrupts({
+    if (rollback && !openmp_restore(bundled))
+      warning("PyTorch's own runtime could NOT be put back",
+              openmp_restore_hint(bundled), call. = FALSE)
+  }), add = TRUE, after = FALSE)
+  if (repaired) {
+    target <- openmp_link_target(omp, state$loaded[1])
+    suspendInterrupts({
+      openmp_link(bundled, target)
+      rollback <- TRUE
+    })
+  }
+  # Recheck existing links too: a previous owner may have died during its
+  # probe, or R's runtime may have changed since a successful earlier probe.
+  check <- tryCatch(openmp_check_torch(python), error = function(e)
+    list(ok = FALSE, timed_out = FALSE, output = conditionMessage(e)))
+  if (!isTRUE(check$ok)) {
+    restored <- allowed && openmp_restore(bundled)
+    rollback <- FALSE
+    stop("PyTorch failed a test of loading and computing with the linked ",
+         "OpenMP runtime",
+         if (isTRUE(check$timed_out)) " (the test did not finish in time)",
          ", so spaCy was not loaded.\n",
          if (restored) "PyTorch's own runtime was put back."
+         else if (!allowed) "The environment was left unchanged."
          else paste0("PyTorch's own runtime could NOT be put back",
                      openmp_restore_hint(bundled)),
          if (length(check$output))
@@ -71,6 +89,8 @@ resolve_openmp_conflict <- function(python = reticulate::py_config()$python) {
          "an environment whose torch works with R's OpenMP runtime.",
          call. = FALSE)
   }
+  rollback <- FALSE
+  if (!repaired) return(invisible(FALSE))
   message("PyTorch's OpenMP runtime was replaced by a link to the one that R ",
           "uses, since loading both ends the R session ",
           "(see ?spacy_initialize):\n  ", bundled, " -> ", target,
@@ -126,7 +146,8 @@ openmp_refusal <- function(bundled, loaded, target, fix) {
       "unless you allow it. "),
     "To allow it, set options(spacyr.openmp.fix = \"always\") and call ",
     "spacy_initialize() again. To make the change yourself:\n  ",
-    "mv ", shQuote(bundled), " ", shQuote(backup), " && ln -s ",
+    "test ! -e ", shQuote(backup), " && test ! -L ", shQuote(backup),
+    " && mv ", shQuote(bundled), " ", shQuote(backup), " && ln -s ",
     shQuote(target), " ", shQuote(bundled), "\n",
     "PyTorch then uses R's runtime also outside R. See the section ",
     "\"OpenMP on macOS\" in ?spacy_initialize.")
@@ -155,91 +176,127 @@ openmp_link_target <- function(omp, loaded,
 
 openmp_backup <- function(bundled) paste0(bundled, ".orig")
 
-# Replace bundled by a link to target, keeping a regular file as the backup
-# (a backup from an earlier version of torch is replaced). The link is made
-# beside bundled and renamed onto it, so that there is a runtime at that path
-# at every moment, and a step that fails leaves torch's own in place.
+# Stage both the link and a verified backup beside the library, then publish
+# each with rename(). Never remove a working runtime to make room for a link.
+# On any error or interrupt, restore both the runtime and the previous backup.
 openmp_link <- function(bundled, target) {
   backup <- openmp_backup(bundled)
-  link <- paste0(bundled, ".spacyr-link")
-  made_backup <- FALSE
-  fail <- function(step) {
-    unlink(link)
-    # leave the environment as it was found
-    if (made_backup && !is_link(bundled) && file.exists(bundled)) unlink(backup)
-    stop("PyTorch's OpenMP runtime, ", bundled, ", would end the R session ",
-         "when loaded alongside the one that R has loaded, and could not be ",
-         "replaced by a link to it (", step, "), so spaCy was not loaded. ",
-         "Check that you can write to its directory, or make the change ",
-         "yourself:\n  mv ", shQuote(bundled), " ", shQuote(backup),
-         " && ln -s ", shQuote(target), " ", shQuote(bundled), call. = FALSE)
-  }
+  stage <- function() tempfile(".spacyr-openmp-", tmpdir = dirname(bundled))
+  link <- stage()
+  saved <- stage()
+  previous <- stage()
+  published <- linked <- complete <- FALSE
+  had_backup <- file.exists(backup) || is_link(backup)
+  was_link <- is_link(bundled)
+  old_target <- if (was_link) Sys.readlink(bundled) else NULL
   quietly <- function(expr) isTRUE(suppressWarnings(expr))
-
-  if (!is_link(bundled)) {
-    if ((file.exists(backup) || is_link(backup)) && !quietly(file.remove(backup)))
-      fail("an earlier backup could not be removed")
-    made_backup <- quietly(file.link(bundled, backup)) ||
-      quietly(file.copy(bundled, backup, copy.date = TRUE))
-    if (!made_backup || !file.exists(backup) ||
-        !identical(file.size(backup), file.size(bundled)))
-      fail("the original could not be kept as a backup")
+  fail <- function(step)
+    stop("PyTorch's OpenMP runtime, ", bundled, ", could not be replaced ",
+         "by a link (", step, "), so spaCy was not loaded. ",
+         "Check that you can write to its directory. See ?spacy_initialize.",
+         call. = FALSE)
+  copy_backup <- function(from, to) {
+    made <- quietly(file.link(from, to)) ||
+      quietly(file.copy(from, to, copy.date = TRUE))
+    made && utils::file_test("-f", to) && !is_link(to) &&
+      !is.na(tools::md5sum(to)) &&
+      identical(unname(tools::md5sum(from)), unname(tools::md5sum(to)))
   }
-  unlink(link)
+  on.exit(suspendInterrupts({
+    restored <- backup_restored <- TRUE
+    if (!complete) {
+      if (linked) {
+        restored <- if (was_link) {
+          quietly(file.symlink(old_target, link)) && quietly(file.rename(link, bundled))
+        } else openmp_restore(bundled)
+        if (!restored)
+          warning("PyTorch's own runtime could NOT be put back",
+                  openmp_restore_hint(bundled), call. = FALSE)
+      }
+      if (published && restored) {
+        undone <- if (had_backup) quietly(file.rename(previous, backup))
+                  else !file.exists(backup) || quietly(file.remove(backup))
+        backup_restored <- undone
+        if (!undone)
+          warning("Could not restore the previous OpenMP backup; check ", backup,
+                  " and ", previous, call. = FALSE)
+      }
+    }
+    # Keep recovery material if rollback failed.
+    for (path in c(link, saved, if (complete || (restored && backup_restored)) previous)) {
+      if ((file.exists(path) || is_link(path)) && !quietly(file.remove(path)))
+        warning("Could not remove temporary OpenMP file ", path, call. = FALSE)
+    }
+  }), add = TRUE)
+
+  if (!utils::file_test("-f", target)) fail("the target is not a regular file")
+  if (had_backup && (is_link(backup) || !utils::file_test("-f", backup)))
+    fail("the backup is not a regular file")
+  if (was_link) {
+    if (!had_backup) fail("there is no original runtime backup")
+  } else if (!utils::file_test("-f", bundled)) fail("the original is not a regular file")
   if (!quietly(file.symlink(target, link))) fail("the link could not be made")
-  if (!quietly(file.rename(link, bundled))) fail("the link could not be put in place")
-  if (!is_link(bundled) || !file.exists(bundled))
-    fail("the link is not in place")
+  if (!was_link) {
+    if (!copy_backup(bundled, saved)) fail("the original could not be backed up")
+    if (had_backup && !copy_backup(backup, previous))
+      fail("the previous backup could not be preserved")
+    suspendInterrupts({
+      if (!quietly(file.rename(saved, backup))) fail("the backup could not be put in place")
+      published <- TRUE
+    })
+  }
+  suspendInterrupts({
+    if (!quietly(file.rename(link, bundled))) fail("the link could not be put in place")
+    linked <- TRUE
+  })
+  if (!is_link(bundled) || !utils::file_test("-f", bundled)) fail("the link is not in place")
+  complete <- TRUE
   invisible(TRUE)
 }
 
-# Put torch's own runtime back from its backup. Returns whether torch's own
-# runtime, a regular file, is in place afterwards.
+# Restore only a regular backup. A symlink or directory must never be renamed
+# over the runtime, and a failed rename must not be reported as success.
 openmp_restore <- function(bundled) {
   backup <- openmp_backup(bundled)
-  # renaming onto the link replaces it in one step
-  if (file.exists(backup)) suppressWarnings(file.rename(backup, bundled))
-  !is_link(bundled) && file.exists(bundled)
+  tryCatch({
+    if (file.exists(backup) || is_link(backup)) {
+      if (is_link(backup) || !utils::file_test("-f", backup)) return(FALSE)
+      digest <- unname(tools::md5sum(backup))
+      if (is.na(digest) || !isTRUE(suppressWarnings(file.rename(backup, bundled))))
+        return(FALSE)
+      return(!is_link(bundled) && utils::file_test("-f", bundled) &&
+               identical(unname(tools::md5sum(bundled)), digest))
+    }
+    !is_link(bundled) && utils::file_test("-f", bundled)
+  }, error = function(e) FALSE)
 }
 
 # what to do by hand when torch's own runtime could not be put back
 openmp_restore_hint <- function(bundled) {
   backup <- openmp_backup(bundled)
-  if (file.exists(backup))
+  if (!is_link(backup) && utils::file_test("-f", backup))
     paste0(": it is still at ", backup, ". To put it back yourself:\n  mv ",
            shQuote(backup), " ", shQuote(bundled))
-  else paste0(": there is no backup of it at ", backup,
+  else paste0(": there is no usable regular backup of it at ", backup,
               ". Reinstall torch in the environment to get it back.")
 }
 
-# Hold a lock on torch's runtime, a directory beside it, so that R processes
-# that start spaCy in the same Python environment at the same time do not
-# change the runtime under each other. Waits for another process's lock, and
-# takes over one so old that its process must have ended. Returns the lock's
-# path, to be removed with unlink(recursive = TRUE).
-openmp_lock <- function(bundled, wait = 300, stale = 900) {
-  lock <- paste0(bundled, ".spacyr-lock")
-  started <- Sys.time()
-  seconds_since <- function(time) as.numeric(difftime(Sys.time(), time, units = "secs"))
-  repeat {
-    if (dir.create(lock, showWarnings = FALSE)) return(lock)
-    if (!dir.exists(lock))
-      stop("PyTorch's OpenMP runtime, ", bundled, ", would end the R session ",
-           "when loaded alongside the one that R has loaded, and its ",
-           "directory cannot be written to, so spaCy was not loaded. See the ",
-           "section \"OpenMP on macOS\" in ?spacy_initialize.", call. = FALSE)
-    age <- seconds_since(file.info(lock)$mtime)
-    if (!is.na(age) && age > stale) {
-      unlink(lock, recursive = TRUE)
-      next
-    }
-    if (seconds_since(started) > wait)
-      stop("Another process has been changing PyTorch's OpenMP runtime for ",
-           "more than ", wait, " seconds, so spaCy was not loaded. If no other ",
-           "R session is starting spaCy, remove ", lock, " and try again.",
-           call. = FALSE)
-    Sys.sleep(0.25)
-  }
+openmp_lock_path <- function(bundled) paste0(bundled, ".spacyr-lock")
+
+# OS locks are released when a process exits, including after a crash. Keep
+# the lock file: unlinking it can let two processes lock different inodes at
+# the same path. Never steal a lock merely because its owner has been slow.
+openmp_lock <- function(bundled, wait = 300) {
+  lock <- tryCatch(filelock::lock(openmp_lock_path(bundled), timeout = wait * 1000),
+                   error = function(e)
+    stop("PyTorch's OpenMP runtime directory cannot be written to or locked: ",
+         conditionMessage(e), ". spaCy was not loaded.", call. = FALSE))
+  if (is.null(lock))
+    stop("Another process has been changing PyTorch's OpenMP runtime for ",
+         "more than ", wait, " seconds, so spaCy was not loaded. ",
+         "Wait for that process to finish and try again; do not remove ",
+         openmp_lock_path(bundled), ".", call. = FALSE)
+  lock
 }
 
 # Whether torch works with the runtime now in place: in a process of its own,
