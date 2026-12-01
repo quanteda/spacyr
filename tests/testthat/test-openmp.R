@@ -949,6 +949,12 @@ test_that("R's runtime is linked by the path that does not name R's version", {
 
 # The lock and the record, with the Python module itself ---------------
 
+# The output so far of a process started without waiting for it: none before
+# the process has created the file
+read_log <- function(log) {
+  if (file.exists(log)) readLines(log, warn = FALSE) else character()
+}
+
 # the Python module as spacy_initialize() loads it, or skip
 real_openmp_module <- function() {
   skip_on_cran()
@@ -982,7 +988,7 @@ other_process_locks <- function(directory, exclusive, seconds, ready) {
   while (!file.exists(ready) && difftime(Sys.time(), started, units = "secs") < 20)
     Sys.sleep(0.05)
   if (!file.exists(ready))
-    stop("the other process did not lock: ", paste(readLines(log), collapse = "\n"))
+    stop("the other process did not lock: ", paste(read_log(log), collapse = "\n"))
   log
 }
 
@@ -1097,11 +1103,10 @@ test_that("sessions that start together all get through, one making the change",
               shQuote(c(system.file("python", package = "spacyr"), f$bundled, f$loaded))),
             wait = FALSE, stdout = log, stderr = log)
   finished <- function() all(vapply(logs, function(log)
-    file.exists(log) && any(grepl("^(linked|found) in ", readLines(log, warn = FALSE))) ||
-      any(grepl("^Error|Execution halted", readLines(log, warn = FALSE))), logical(1)))
+    any(grepl("^(linked|found) in |^Error|Execution halted", read_log(log))), logical(1)))
   started <- Sys.time()
   while (!finished() && difftime(Sys.time(), started, units = "secs") < 90) Sys.sleep(0.2)
-  out <- lapply(logs, readLines, warn = FALSE)
+  out <- lapply(logs, read_log)
   info <- paste(unlist(out), collapse = "\n")
   results <- unlist(lapply(out, grep, pattern = "^(linked|found) in ", value = TRUE))
   # every session got through, in far less than the time it would wait
@@ -1148,7 +1153,7 @@ test_that("a session waits for another's change and its test, or its undoing", {
     started <- Sys.time()
     while (!file.exists(ready) && difftime(Sys.time(), started, units = "secs") < 20)
       Sys.sleep(0.02)
-    expect_true(file.exists(ready), info = paste(readLines(log), collapse = "\n"))
+    expect_true(file.exists(ready), info = paste(read_log(log), collapse = "\n"))
     if (!file.exists(ready)) next
 
     # this session: the mocked runtimes, and the module's own lock
