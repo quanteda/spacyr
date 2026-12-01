@@ -15,6 +15,7 @@ dplyr
 env
 equivalencies
 etc
+forkserver
 gfm
 Gruber
 io
@@ -33,9 +34,14 @@ miniconda
 NLP
 OntoNotes
 ORG
+OMP
+OpenMP
 parsers
 PyPI
+PyTorch
+PyTorch's
 pkgdown
+R's
 quanteda
 reticulate
 rmarkdown

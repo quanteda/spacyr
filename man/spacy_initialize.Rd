@@ -119,7 +119,93 @@ worker of \code{parallel::mclapply()}, or of \code{n_process} greater than 1 whe
 workers are started by fork, that uses \strong{tokenizers} after the parent has
 used it can then hang. Leave the setting at \code{"false"} whenever that can
 happen.
+
+PyTorch's warning that \code{torch.jit.script} is deprecated is not shown while
+the model is loaded. A library that transformer pipelines such as
+\code{en_core_web_trf} require calls that function, so the warning would come
+with every such pipeline, whatever the user does. On Python 3.14 or later,
+PyTorch warns instead that \code{torch.jit.script} is not supported and may
+break, and that warning is shown: an environment with an earlier version
+of Python avoids it.
 }
+\section{OpenMP on macOS}{
+
+R for macOS has its own copy of the OpenMP runtime, \code{libomp.dylib}, which
+packages such as \pkg{data.table} load, and PyTorch, which transformer
+pipelines such as \code{en_core_web_trf} install, bundles another. A process
+that loads both is ended by the second, with the message
+"OMP: Error #15", and spaCy imports PyTorch whenever it is installed, so
+that the R session would end in \code{spacy_initialize()} for any language
+model.
+
+To prevent this, \code{spacy_initialize()} can replace PyTorch's copy in the
+Python environment, \code{torch/lib/libomp.dylib}, by a link to the runtime that
+R has loaded, so that the process has only one. It says so in a message,
+and keeps the original beside the link as \code{libomp.dylib.orig}. This happens
+once for an environment, and again after PyTorch is reinstalled or updated
+in it. PyTorch then uses R's runtime also when the environment is used
+outside R.
+
+Because this changes files of the Python environment, the option
+\code{spacyr.openmp.fix} says where it may be done:
+\describe{
+\item{\code{"auto"}}{(the default) only in the virtual environment that
+\pkg{spacyr} manages, which \code{\link[=spacy_install]{spacy_install()}} creates: the one named by
+\code{SPACY_PYTHON}, by default \code{"r-spacyr"}. A Python chosen with
+\code{RETICULATE_PYTHON} is not changed.}
+\item{\code{"always"}}{in any Python environment, including one chosen with
+\code{RETICULATE_PYTHON}, which may be shared with other projects or managed
+by conda or another tool.}
+\item{\code{"never"}}{in none.}
+}
+Where the conflict is found and the change is not allowed,
+\code{spacy_initialize()} stops with an error before spaCy is loaded, and
+changes no file. The error gives the command for making the change
+yourself; set \code{options(spacyr.openmp.fix = "always")} to let
+\pkg{spacyr} make it.
+
+After making the link, \code{spacy_initialize()} tests PyTorch with R's runtime
+in a separate Python process, by importing it and computing with two
+threads, with a 180-second time limit. If the test fails, cannot be
+started, or does not finish, PyTorch's own runtime is put back and
+\code{spacy_initialize()} stops with an error, whatever the reason for the
+failure: an error is preferable to the end of the R session. Should the
+runtime not be put back, the error says so and how to do it.
+
+A passed test is recorded in the file \code{libomp.dylib.spacyr-verified} beside
+the runtime, with what was tested: the link, R's runtime, PyTorch's own
+runtime and PyTorch's libraries. While all of these are as recorded, later
+sessions use the link without testing it again. When any of them has
+changed, as after an update of R or of PyTorch, or when there is no record,
+as after a test that was interrupted, the link is tested again before it is
+used. In an environment that \code{spacy_initialize()} may not change, a link
+without a record is tested in every session, and no record is written.
+
+R sessions that use the same environment coordinate through a lock on the
+directory of the runtime, which the operating system releases when a
+session ends. A session that changes or tests the runtime holds the lock
+exclusively. Every other session shares it from before it looks at the
+runtime until spaCy is loaded, so that the runtime cannot be changed
+between its being checked and its being loaded; sessions that share the
+lock do not wait for each other. The directory is locked, and not a file
+in it, so that users of an environment that they cannot write to, such as
+one installed for all users of a computer, take part as well. A session
+waits up to 300 seconds for other sessions, then stops with an error. The
+lock coordinates \pkg{spacyr} sessions only: stop them before updating
+PyTorch with another tool.
+
+The replacement and its backup are staged in the same directory and
+renamed into place, with each operation checked, and a failed replacement
+leaves the previous runtime and backup in place. A link that has no
+\code{libomp.dylib.orig} beside it, such as one made by hand, is pointed at R's
+runtime as well; the link it was is kept as \code{libomp.dylib.spacyr-previous}
+until PyTorch has passed its test, and put back if it fails. A dangling
+link that cannot be repaired stops initialization. To undo a completed
+repair, first stop sessions using the environment, then rename
+\code{libomp.dylib.orig} to \code{libomp.dylib}, replacing the link, and delete
+\code{libomp.dylib.spacyr-verified}.
+}
+
 \examples{
 \dontrun{
 # academic titles as part of a person's name

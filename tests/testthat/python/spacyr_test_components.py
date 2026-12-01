@@ -3,6 +3,7 @@
 # entities with one entity at its start, labelled "VIA_CALL" and one token
 # long, or labelled "VIA_PIPE" and two tokens long (so that the path also
 # shows in entity text), and sets the first token's norm_ to the label.
+import warnings
 from spacy.language import Language
 from spacy.tokens import Span
 
@@ -229,3 +230,36 @@ def add_lemma_setter_ruler(nlp, lemma = "dog"):
                          after = "lemmatizer")
     ruler.add(patterns = [[{"LOWER": "dogs"}]],
               attrs = {"_": {"spacyr_test_mark": True}})
+
+
+# A component whose factory gives the two warnings that PyTorch gives for
+# torch.jit.script, and one other, when a pipeline with the component is
+# created or loaded, so that the tests can see which of them are shown.
+TORCHSCRIPT_DEPRECATED = ("`torch.jit.script` is deprecated. Please switch to "
+                          "`torch.compile` or `torch.export`.")
+TORCHSCRIPT_UNSUPPORTED = ("`torch.jit.script` is not supported in Python 3.14+ "
+                           "and may break. Please switch to `torch.compile` or "
+                           "`torch.export`.")
+OTHER_WARNING = "spacyr test component: another warning"
+
+def _unchanged(doc):
+    return doc
+
+if not Language.has_factory("spacyr_test_warner"):
+    @Language.factory("spacyr_test_warner")
+    def make_warner(nlp, name):
+        for message in (TORCHSCRIPT_DEPRECATED, TORCHSCRIPT_UNSUPPORTED, OTHER_WARNING):
+            warnings.warn(message, FutureWarning)
+        return _unchanged
+
+# Records the warnings that Python would show between start() and stop(),
+# instead of printing them, and returns their messages.
+class WarningRecorder:
+    def start(self):
+        self._catch = warnings.catch_warnings(record = True)
+        self._caught = self._catch.__enter__()
+        warnings.simplefilter("always")
+
+    def stop(self):
+        self._catch.__exit__(None, None, None)
+        return [str(w.message) for w in self._caught]
