@@ -151,8 +151,9 @@ test_that("the Python module finds runtimes without importing torch", {
           "Can't initialize")
   on.exit(try(spacy_finalize(), silent = TRUE), add = TRUE)
   omp <- spacyr:::load_spacyr_module("spacyr_openmp")
-  loaded <- unlist(omp$loaded_runtimes())
-  expect_true(is.null(loaded) || is.character(loaded))
+  # none on other systems than macOS
+  loaded <- as.character(unlist(omp$loaded_runtimes()))
+  if (!spacyr:::is_osx()) expect_identical(loaded, character())
   expect_true(all(basename(loaded) == "libomp.dylib"))
   bundled <- omp$torch_runtime()
   expect_true(is.null(bundled) || basename(bundled) == "libomp.dylib")
