@@ -113,15 +113,43 @@
 #' that loads both is ended by the second, with the message
 #' "OMP: Error #15", and spaCy imports PyTorch whenever it is installed, so
 #' that the R session would end in `spacy_initialize()` for any language
-#' model. To prevent this, `spacy_initialize()` replaces PyTorch's copy in the
+#' model.
+#'
+#' To prevent this, `spacy_initialize()` can replace PyTorch's copy in the
 #' Python environment, `torch/lib/libomp.dylib`, by a link to the runtime that
-#' R has loaded, and says so in a message; the original is kept beside it as
-#' `libomp.dylib.orig`. This happens once for an environment, and again after
-#' PyTorch is reinstalled or updated in it. PyTorch then uses R's runtime also
-#' when the environment is used outside R. If PyTorch cannot be imported with
-#' R's runtime, its own is put back and `spacy_initialize()` stops with an
-#' error. To undo the change, delete the link and rename `libomp.dylib.orig`
-#' to `libomp.dylib`.
+#' R has loaded, so that the process has only one. It says so in a message,
+#' and keeps the original beside the link as `libomp.dylib.orig`. This happens
+#' once for an environment, and again after PyTorch is reinstalled or updated
+#' in it. PyTorch then uses R's runtime also when the environment is used
+#' outside R.
+#'
+#' Because this changes files of the Python environment, the option
+#' `spacyr.openmp.fix` says where it may be done:
+#' \describe{
+#'   \item{`"auto"`}{(the default) only in the virtual environment that
+#'   \pkg{spacyr} manages, which [spacy_install()] creates: the one named by
+#'   `SPACY_PYTHON`, by default `"r-spacyr"`. A Python chosen with
+#'   `RETICULATE_PYTHON` is not changed.}
+#'   \item{`"always"`}{in any Python environment, including one chosen with
+#'   `RETICULATE_PYTHON`, which may be shared with other projects or managed
+#'   by conda or another tool.}
+#'   \item{`"never"`}{in none.}
+#' }
+#' Where the conflict is found and the change is not allowed,
+#' `spacy_initialize()` stops with an error before spaCy is loaded, and
+#' changes no file. The error gives the command for making the change
+#' yourself; set `options(spacyr.openmp.fix = "always")` to let
+#' \pkg{spacyr} make it.
+#'
+#' After making the link, `spacy_initialize()` tests PyTorch with R's runtime
+#' in a separate Python process, by importing it and computing with two
+#' threads. If the test fails or does not finish, PyTorch's own runtime is put
+#' back and `spacy_initialize()` stops with an error, whatever the reason for
+#' the failure: an error is preferable to the end of the R session. Should the
+#' runtime not be put back, the error says so and how to do it. R processes
+#' that start spaCy in the same environment at the same time take turns at
+#' making the change. To undo it, rename `libomp.dylib.orig` to
+#' `libomp.dylib`, replacing the link.
 #' @seealso [as_entity_patterns()]
 #' @examples
 #' \dontrun{

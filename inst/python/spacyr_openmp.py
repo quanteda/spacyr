@@ -45,5 +45,17 @@ def torch_runtime():
             return path
     return None
 
+def same_file(a, b):
+    """Whether two paths are the same file, following links.
+
+    Files are compared by their identity in the file system, not by their
+    paths, so two hard links to a file are the same file. False when either
+    path does not exist, as for a link whose target is missing.
+    """
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
 def torch_imported():
     return "torch" in sys.modules
