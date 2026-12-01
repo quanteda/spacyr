@@ -70,6 +70,7 @@ Most code written for 1.4.0 runs unchanged. These changes can need attention; ea
 
 ## Bug fixes
 
+* `spacy_initialize()` no longer ends the R session on macOS when PyTorch is installed in the Python environment, as it is with a transformer pipeline such as `en_core_web_trf` (#325). R for macOS has its own copy of the OpenMP runtime, `libomp.dylib`, which **data.table** loads, and PyTorch bundles another; a process that loads both is ended by the second with "OMP: Error #15", and since spaCy imports PyTorch whenever it is installed, this happened for every language model, with RStudio reporting that the session was aborted. `spacy_initialize()` now replaces PyTorch's copy in the Python environment by a link to the runtime that R has loaded, before spaCy is imported, and says so in a message; the original is kept beside it as `libomp.dylib.orig`. If PyTorch cannot be imported with R's runtime, its own is put back and `spacy_initialize()` stops with an error instead. See the section "OpenMP on macOS" in `?spacy_initialize`.
 * `entity_extract()` and `entity_consolidate()` now keep entity labels that contain underscores, such as a custom `PUBLIC_AGENCY` label. Previously they cut the label at its first underscore, giving `PUBLIC`. The labels of spaCy's standard models have no underscores, so their results are unchanged.
 
 ## Documentation

@@ -97,6 +97,23 @@
 #' workers are started by fork, that uses **tokenizers** after the parent has
 #' used it can then hang. Leave the setting at `"false"` whenever that can
 #' happen.
+#'
+#' @section OpenMP on macOS:
+#' R for macOS has its own copy of the OpenMP runtime, `libomp.dylib`, which
+#' packages such as \pkg{data.table} load, and PyTorch, which transformer
+#' pipelines such as `en_core_web_trf` install, bundles another. A process
+#' that loads both is ended by the second, with the message
+#' "OMP: Error #15", and spaCy imports PyTorch whenever it is installed, so
+#' that the R session would end in `spacy_initialize()` for any language
+#' model. To prevent this, `spacy_initialize()` replaces PyTorch's copy in the
+#' Python environment, `torch/lib/libomp.dylib`, by a link to the runtime that
+#' R has loaded, and says so in a message; the original is kept beside it as
+#' `libomp.dylib.orig`. This happens once for an environment, and again after
+#' PyTorch is reinstalled or updated in it. PyTorch then uses R's runtime also
+#' when the environment is used outside R. If PyTorch cannot be imported with
+#' R's runtime, its own is put back and `spacy_initialize()` stops with an
+#' error. To undo the change, delete the link and rename `libomp.dylib.orig`
+#' to `libomp.dylib`.
 #' @seealso [as_entity_patterns()]
 #' @examples
 #' \dontrun{
@@ -184,6 +201,11 @@ spacy_initialize <- function(model = "en_core_web_sm",
   }, add = TRUE)
   Sys.setenv(TOKENIZERS_PARALLELISM = parallelism)
   os$environ$`__setitem__`("TOKENIZERS_PARALLELISM", parallelism)
+
+  # before spaCy is imported, which imports torch when it is installed: on
+  # macOS, torch's own OpenMP runtime ends the R session when R has loaded
+  # another (#325)
+  if (is_osx()) resolve_openmp_conflict()
 
   spacyr_env$module <- load_spacyr_module()
   spacy_version <- spacyr_env$module$spacy_version()
