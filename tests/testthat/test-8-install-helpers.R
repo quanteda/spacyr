@@ -13,6 +13,60 @@ test_that("python_satisfies() handles PyPI requirement strings", {
   expect_true(spacyr:::python_satisfies("3.12.1", ""))
 })
 
+test_that("the Python requirement is read from PyPI metadata after non-ASCII text", {
+  # as on PyPI, the description precedes the requirement and contains emoji,
+  # which shift character positions in regexpr() on Windows
+  json <- paste0('{"info":{"description":"spaCy \U0001F4AB \U0001F680 café ',
+                 '✨ \U0001F30C","requires_python":"<3.15,>=3.9",',
+                 '"summary":"Industrial-strength NLP"},',
+                 '"urls":[{"requires_python":">=3.6"}]}')
+  expect_identical(spacyr:::parse_requires_python(json), "<3.15,>=3.9")
+  # readLines() returns the text without an encoding mark
+  unmarked <- enc2native(json)
+  Encoding(unmarked) <- "unknown"
+  expect_identical(spacyr:::parse_requires_python(unmarked), "<3.15,>=3.9")
+
+  expect_identical(
+    spacyr:::parse_requires_python('{"info":{"requires_python": ">=3.9, <3.15"}}'),
+    ">=3.9,<3.15")
+  expect_identical(
+    spacyr:::parse_requires_python('{"info":{"requires_python":">=2.7,!=3.0.*,~=3.6"}}'),
+    ">=2.7,!=3.0.*,~=3.6")
+})
+
+test_that("unusable Python requirements in PyPI metadata are treated as unknown", {
+  expect_null(spacyr:::parse_requires_python('{"info":{"name":"spacy"}}'))
+  expect_null(spacyr:::parse_requires_python('{"info":{"requires_python":null}}'))
+  expect_null(spacyr:::parse_requires_python('{"info":{"requires_python":""}}'))
+  # text that is not a set of version specifiers, as a shifted match gave
+  expect_null(spacyr:::parse_requires_python(
+    '{"info":{"requires_python":".9\\",\\"summary\\":\\"Industrial-stren"}}'))
+  expect_null(spacyr:::parse_requires_python('{"info":{"requires_python":"3.9"}}'))
+  expect_null(spacyr:::parse_requires_python('{"info":{"requires_python":">=3.9,"}}'))
+
+  expect_true(spacyr:::valid_python_requirement("<3.16,>=3.10"))
+  expect_false(spacyr:::valid_python_requirement(".10\",\"summary\":\"Industrial-stren"))
+  expect_false(spacyr:::valid_python_requirement(NA_character_))
+  expect_false(spacyr:::valid_python_requirement(character()))
+})
+
+test_that("the fallback installs a Python allowed by the parsed requirement", {
+  asked <- NULL
+  local_mocked_bindings(
+    install_python = function(version = "3.12:latest", list = FALSE) {
+      if (list) return(c("3.12.10", "3.14.10", "3.15.2"))
+      asked <<- version
+      version
+    },
+    .package = "reticulate"
+  )
+  json <- paste0('{"info":{"description":"\U0001F4AB\U0001F680",',
+                 '"requires_python":"<3.15,>=3.9","summary":"x"}}')
+  req <- spacyr:::parse_requires_python(json)
+  expect_identical(spacyr:::install_spacy_python(req), "3.14.10")
+  expect_identical(asked, "3.14.10")
+})
+
 test_that("spaCy metadata is looked up for unpinned versions and exact pins", {
   expect_identical(spacyr:::spacy_pkg_spec("latest"), "spacy")
   expect_identical(spacyr:::spacy_pkg_spec("3.8.13"), "spacy==3.8.13")

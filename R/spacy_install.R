@@ -220,11 +220,30 @@ spacy_python_requirement <- function(version) {
     error = function(e) NULL
   )
   if (is.null(json)) return(NULL)
-  # the first match is the release's own requirement in the "info" section
-  req <- regmatches(json, regexpr('"requires_python":\\s*"[^"]*"', json))
-  if (!length(req)) return(NULL)
-  req <- sub('^"requires_python":\\s*"([^"]*)"$', "\\1", req)
-  if (nzchar(req)) req else NULL
+  parse_requires_python(json)
+}
+
+# Extract "requires_python" from PyPI's JSON for a release; NULL if it is
+# absent, empty, or not a set of version specifiers that spacyr can check.
+parse_requires_python <- function(json) {
+  # Match and extract by bytes. The package description precedes this field
+  # and contains emoji; on Windows regexpr() counts each of those as two
+  # characters, so that character positions point past the match.
+  # The first match is the release's own requirement in the "info" section.
+  m <- regexpr('"requires_python":\\s*"[^"]*"', json, useBytes = TRUE)
+  if (m < 0) return(NULL)
+  req <- regmatches(json, m)
+  req <- sub('^"requires_python":\\s*"([^"]*)"$', "\\1", req, useBytes = TRUE)
+  req <- gsub("\\s+", "", req)
+  if (valid_python_requirement(req)) req else NULL
+}
+
+# is this a comma-separated set of the specifiers python_satisfies() handles?
+valid_python_requirement <- function(requirement) {
+  if (length(requirement) != 1 || is.na(requirement) || !nzchar(requirement))
+    return(FALSE)
+  clause <- "(~=|==|!=|<=|>=|<|>)[0-9]+(\\.[0-9]+)*(\\.\\*)?"
+  grepl(paste0("^", clause, "(,", clause, ")*$"), requirement)
 }
 
 # does a Python version satisfy a requirement such as "<3.16,>=3.10"?
